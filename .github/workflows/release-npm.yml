@@ -1,0 +1,123 @@
+# ============================================================================
+# CD —— 打 tag 即发布 challenge-client 到 npm
+#
+# 家族 CI 规范（fullstack-rules → ci-conventions.md §六）：发布族一律
+#   `release-<target>.yml`；本仓发布目标是 npm 包 ⇒ release-npm.yml。
+#
+# 🔴 认证方式：**Trusted Publishing（OIDC）** —— 仓库里不放任何长期 token。
+#   一次性配置（在 npmjs.com，不是 GitHub）：
+#     challenge-client 包页 → Settings → Trusted Publisher → Add trusted publisher
+#       Organization or user : yijiu2025
+#       Repository           : challenge-client
+#       Workflow filename    : release-npm.yml
+#       Environment          : 留空
+#       Allowed actions      : 必须勾选 **npm publish**
+#
+# 🔴 两条硬前提（由「校验 OIDC 前置条件」步骤把关）：
+#   · permissions: id-token: write —— 没有它拿不到 OIDC token
+#   · npm CLI ≥ 11.5.1 且 Node ≥ 22.14.0 —— 版本不够时 OIDC 静默不生效，
+#     npm 回退找 token 然后以 401 收场。
+#
+# 触发方式：推 tag（`git tag v1.0.1 && git push origin v1.0.1`）；
+#   手动重跑用 workflow_dispatch 并填 tag 名。
+#
+# ⚠️ 本包是**纯源码包**（main/types 直接指 src/index.ts，无构建步骤）：
+#   消费方经 vite alias + tsconfig paths 源码直供（与 oauth21/vault 同构），
+#   npm 版只作为独立仓 / 无 monorepo 场景的兜底。发布前无需 build。
+# ============================================================================
+
+name: Publish npm
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的 tag（例 v1.0.0）；发布失败重跑时填同一个 tag'
+        required: true
+
+concurrency:
+  group: release-npm-${{ github.ref }}
+  # 发布中途取消会留下「已推 registry 但没跑完」的半截状态，所以不取消
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  # 🔴 Trusted Publishing 必需：向 GitHub 申请 OIDC token
+  id-token: write
+
+jobs:
+  publish:
+    name: 发布 challenge-client 到 npm
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # 🔴 防 ref 注入：workflow_dispatch 的 inputs.tag 完全由触发者控制，
+      #    checkout 前用纯 shell 校验 tag 形态（不依赖仓库代码）。
+      - name: 校验 tag 名（防 ref 注入）
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          echo "$INPUT_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || {
+            echo "::error::inputs.tag 必须形如 v1.2.3，收到「$INPUT_TAG」——拒绝 checkout 任意 ref"
+            exit 1
+          }
+          echo "tag 形态合法：$INPUT_TAG"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          # 🔴 固定 24：Trusted Publishing 要求 Node ≥ 22.14.0（自带 npm 11.x）
+          node-version: '24'
+
+      - name: 校验 OIDC 前置条件
+        run: |
+          node -e "
+          const { execSync } = require('child_process');
+          const ge = (v, [a, b, c]) => {
+            const [x, y, z] = v.split('.').map(Number);
+            return x > a || (x === a && (y > b || (y === b && z >= c)));
+          };
+          let npmV = execSync('npm -v').toString().trim();
+          if (!ge(npmV, [11, 5, 1])) {
+            console.log('npm ' + npmV + ' 不满足 OIDC 要求，就地升级…');
+            // 🔴 pin 具体版本而非 @latest：latest 是可变标签，被劫持会装到恶意 npm CLI
+            execSync('npm i -g npm@11.5.1', { stdio: 'inherit' });
+            npmV = execSync('npm -v').toString().trim();
+          }
+          if (!ge(npmV, [11, 5, 1])) {
+            console.error('::error::升级后 npm 仍是 ' + npmV + '（需 ≥ 11.5.1）');
+            process.exit(1);
+          }
+          const nodeV = execSync('node -v').toString().trim().replace(/^v/, '');
+          if (!ge(nodeV, [22, 14, 0])) {
+            console.error('::error::node ' + nodeV + ' < 22.14.0（OIDC 要求）');
+            process.exit(1);
+          }
+          if (!process.env.ACTIONS_ID_TOKEN_REQUEST_URL) {
+            console.error('::error::未检测到 OIDC 环境变量——permissions.id-token: write 缺失');
+            process.exit(1);
+          }
+          console.log('OIDC 前置 ✅ npm ' + npmV + ' / node ' + nodeV);
+          "
+
+      # 纯源码包：peerDep vue 由消费方提供，本包无依赖可装；直接校验 + 发布
+      - name: 校验 package.json 与 tag 版本一致
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          TAG_VERSION="${INPUT_TAG#v}"
+          [ "$PKG_VERSION" = "$TAG_VERSION" ] || {
+            echo "::error::package.json 版本（$PKG_VERSION）与 tag（$INPUT_TAG）不一致——先在本地对齐再推 tag"
+            exit 1
+          }
+          echo "版本一致：$PKG_VERSION"
+
+      - name: 发布（npm publish --provenance，OIDC 自动认证）
+        run: npm publish --provenance --no-git-checks
