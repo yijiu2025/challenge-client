@@ -107,9 +107,10 @@ jobs:
           "
 
       # 纯源码包：peerDep vue 由消费方提供，本包无依赖可装；直接校验 + 发布
+      # ⚠️ tag 来源：workflow_dispatch 才有 inputs.tag，tag 推送事件要读 github.ref_name
       - name: 校验 package.json 与 tag 版本一致
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           PKG_VERSION=$(node -p "require('./package.json').version")
           TAG_VERSION="${INPUT_TAG#v}"
